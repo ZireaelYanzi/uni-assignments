@@ -1,0 +1,54 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Build outputs and dependencies
+build/
+bin/
+out/
+.gradle/
+node_modules/
+__pycache__/
+*.pyc
+*.class
+.venv/
+venv/
+renv/library/
+.Rproj.user/
+.ipynb_checkpoints/
+*_files/
+
+# R session state
+.RData
+.Rhistory
+
+# Datasets (not redistributed)
+*.csv
+*.tsv
+*.xlsx
+*.Rds
+*.RData
+*.shp
+*.shx
+*.dbf
+*.prj
+data/
+CD4+_T_Cells/
+Invasive_Tumor/
+housing-prices-ge19.txt
+Stops.txt
+
+# Secrets and credentials
+Credentials.json
+*credentials*
+.env
+.env.*
+*.pem
+*.key
+ticTacToeUsers.json
+user_credentials.txt
+
+# Archives
+*.zip

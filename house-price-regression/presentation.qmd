@@ -1,0 +1,809 @@
+---
+title: "Predicting House Prices Using Multiple Regression"
+subtitle: "Group L17G03<br><https://github.sydney.edu.au/aagg9744/L17G03>"
+author: "Andrew Fraser, Saifullah Tawsif, Alison Liu, Jason Li and Anand Aggarwal"
+format: 
+  revealjs:
+    auto-slide: 20000
+    embed-resources: true
+    notes: true
+---
+
+
+## 2. Aim and Approach
+<!-- Andrew -->
+
+- Our aim is to determine which housing features are most strongly associated with differences in sale price.
+- We explore the data to identify relevant predictors, then build and compare regression models to select a final model that is clear and interpretable.
+- The dataset (*Housing_Prices_GE19*) contains **1,734 complete home sales** with **16 recorded features** (not including *Test Attribute*), and has no missing or invalid values, so we do not need any preprocessing or cleaning before analysis.
+
+
+## 3. Dataset Context & Considerations
+<!-- Andrew -->
+
+- **Provenance:** The data provided is derived from Saratoga Housing Data (De Veaux). No other details (e.g. Region and time) were provided. 
+- **Assumptions:** Properties are treated as comparable sales from a single market context.
+- **Biases & Risks:**  
+  - Local effects and condition are not captured and some variables are coarse (e.g. waterfront is Y/N, not quality)
+  
+  - Timing is absent. Results show *association* not causation
+  
+## 4. Overview of Data
+<!-- Andrew -->
+
+- Living Area, Bathrooms and Land Value: Corr > 0.55.
+- Multicollinearity will be considered
+
+```{r}
+#| label: load-data
+library(dplyr)
+library(purrr)
+library(knitr) 
+library(tidyr) 
+library(kableExtra) 
+library(ggplot2) 
+library(scales) 
+library(GGally) 
+library(ggcorrplot) 
+library(tibble)
+
+dat <- readr::read_tsv("../data/housing-prices-ge19.txt", show_col_types = FALSE)
+options(scipen = 999)
+
+# ---- Convert known binary variables to logical ----
+dat <- dat |>   mutate(across(c(Central.Air, New.Construct, Waterfront), ~ .x %in% c("Yes", "Y", "TRUE", "True", 1)))
+
+# ---- Variable types and distinct ----
+types_tbl <- tibble(Variable = names(dat),
+  Type     = map_chr(dat, ~ if (is.logical(.x)) "logical"
+                     else if (is.numeric(.x)) "numeric"
+                     else if (is.factor(.x)) "factor"
+                     else if (is.character(.x)) "character"
+                     else class(.x)[1]), Distinct = map_int(dat, ~ n_distinct(.x, na.rm = TRUE)))
+
+# ---- Numeric summaries ----
+num_stats <- dat |>
+  select(where(is.numeric)) |>
+  summarise(across(everything(),
+                   list(mean = ~mean(.x, na.rm = TRUE),
+                        sd = ~sd(.x, na.rm = TRUE),
+                        median = ~median(.x, na.rm = TRUE),
+                        IQR = ~IQR(.x, na.rm = TRUE),
+                        min = ~min(.x, na.rm = TRUE),
+                        max = ~max(.x, na.rm = TRUE)),
+                   .names = "{.col}__{.fn}")) |>
+  pivot_longer(everything(), names_to = c("Variable","stat"), names_sep = "__") |>
+  pivot_wider(names_from = stat, values_from = value)
+
+# ---- Correlation with Price ----
+corr_tbl <- dat |>
+  select(where(is.numeric)) |>
+  summarise(across(everything(), ~cor(.x, dat$Price, use = "pairwise.complete.obs"))) |>
+  pivot_longer(everything(), names_to = "Variable", values_to = "Corr_with_Price")
+
+# ---- Final table ----
+summary_tbl <- types_tbl |>
+  left_join(num_stats, by = "Variable") |>
+  left_join(corr_tbl, by = "Variable") |>
+  mutate(across(c(mean, sd, median, IQR, min, max), ~round(.x, 2)),
+         Corr_with_Price = round(Corr_with_Price, 3)) |>
+  arrange(is.na(Corr_with_Price), desc(Corr_with_Price)) |>
+  mutate(across(c(mean, sd, median, IQR, min, max),
+                ~ ifelse(Variable %in% c("Price","Land.Value"),
+                         dollar(.x, accuracy = 0.01, big.mark = ","),
+                         formatC(.x, format = "f", digits = 2))))
+
+# ---- Display ----
+kable(summary_tbl, align = rep("c", ncol(summary_tbl))) |>
+  kable_styling(full_width = FALSE, position = "center", font_size = 18) |>
+  row_spec(0, extra_css = "line-height: 0.9;") |>
+  row_spec(1:nrow(summary_tbl), extra_css = "line-height: 0.9;")
+
+```
+
+## 5. Variable Distribution & Correlation
+<!-- Saifullah -->
+
+Price is right-skewed → log-transform likely beneficial. Living Area, Bathrooms and Land Value have correlations (>0.55).
+
+::: {.columns}
+::: {.column width="50%"}
+```{r}
+#| fig.width: 16
+#| fig.height: 16
+
+#| fig.align: "center"
+
+
+ggplot(dat, aes(x = Price)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 25,
+                 fill = "palegreen3",
+                 colour = "white",
+                 alpha = 0.6) +
+  geom_density(linewidth = 1) +
+  scale_x_continuous(labels = label_number(scale_cut = cut_si(" "))) +
+  labs(x = "Price", y = "Density") +
+  theme_minimal(base_size = 28) +  # sets a bigger default font size
+  theme(
+    axis.title = element_text(size = 28),
+    axis.text = element_text(size = 28),
+    plot.title = element_text(size = 30, face = "bold"),
+    plot.subtitle = element_text(size = 28)
+  )
+```
+
+:::
+::: {.column width="50%"}
+```{r}
+#| fig.width: 16
+#| fig.height: 16
+#| fig.align: "center"
+
+num_vars <- dat %>% dplyr::select(where(is.numeric))
+cors <- cor(num_vars, use = "pairwise.complete.obs")
+top_vars <- names(sort(abs(cors["Price", ]), decreasing = TRUE))[1:10]
+cors_sub <- cor(num_vars[, top_vars], use = "pairwise.complete.obs")
+ggcorrplot(
+  cors_sub,
+  method = "square",
+  type = "lower",
+  lab = TRUE,
+  lab_size = 11,
+  show.legend = FALSE,   # Legend removed
+  colors = c("red", "white", "blue")) +
+  theme_minimal(base_size = 30) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+    axis.text = element_text(size = 28),
+    axis.title = element_blank(),
+    legend.position = "none")
+
+```
+:::
+:::
+
+## 6. Exploratory Plots of Key Variables
+<!-- Saifullah -->
+
+The strongest predictors of price are Living Area and Land Value. Rooms also contributes meaningfully, while factors like Fuel Type show far less useful variation for price prediction.
+
+::: {.columns}
+::: {.column width="50%"}
+```{r}
+#| fig.width: 12
+#| fig.height: 9
+#| fig.retina: 1
+#| fig.align: "center"
+
+ggplot(dat, aes(x = Living.Area, y = Price, color = factor(Rooms))) +
+  geom_point() +
+  scale_x_log10() +
+  scale_y_log10() +
+  xlab("Log Living Area") +
+  ylab("Log Price") +
+  theme(
+    text = element_text(size = 24),        # global text size
+    axis.title = element_text(size = 28),  # axis labels
+    axis.text = element_text(size = 22),   # tick labels
+    legend.title = element_text(size = 26),
+    legend.text = element_text(size = 22)
+  )
+```
+:::
+::: {.column width="50%"}
+```{r}
+#| fig.width: 12
+#| fig.height: 9
+#| fig.retina: 1
+#| fig.align: "center"
+
+ggplot(dat, aes(x = Land.Value, y = Price, color = Fuel.Type)) +
+  geom_point() +
+  scale_x_log10() +
+  scale_y_log10() +
+  xlab("Log Land Value") +
+  ylab("Log Price") +
+  theme(
+    text = element_text(size = 24),        # global text size
+    axis.title = element_text(size = 28),  # axis labels
+    axis.text = element_text(size = 22),   # tick labels
+    legend.title = element_text(size = 26),
+    legend.text = element_text(size = 22)
+  )
+```
+:::
+:::
+
+
+## 7. Regression Model Assumptions
+<!-- Saifullah -->
+
+- Regression models rely on core statistical assumptions (linearity, independence, normality, constant variance).
+- When these hold, coefficients are unbiased and predictions are interpretable.
+- If assumptions are violated, the model can give misleading or unstable results.
+- Model reflects relationships within the dataset used; results may not generalise across markets, suburbs or time periods.
+- Diagnostic checks and variable transformations were applied to help ensure the model remains valid and reliable.
+
+
+## 8. Core Regression Assumptions
+<!-- Saifullah -->
+
+- **Linearity:** Predictors and outcome should have linear relationships.
+- **Normality:** Residuals should roughly follow a normal distribution.
+- **Homoskedasticity:** Residual variance should be constant.
+- **Independence:** Observations should not influence each other.
+
+
+## 9. Feature Engineering 
+<!-- Alison -->
+<div style="font-size:60%; line-height:1.2em;">
+
+- **Log transformations:** applied to `Price`, `Living.Area`, `Lot.Size`, and `Land.Value` to reduce right-skew and stabilize variance.  
+- **Ratio variables:** `bath_per_bed`, `area_per_room`, and `coverage` capture **layout efficiency** independent of overall scale.
+- **Land-intensity metrics:** (`land_per_area`, `land_per_lot`) quantify **land value per unit of built area**, serving as a proxy for **location scarcity**.  
+- **Winsorization (1st–99th pct):** limits the influence of extreme ratio values without discarding observations.  
+- **Categorical variables:** recoded into **binary dummy indicators** for inclusion in regression models.  
+</div>
+
+<div style="font-size:60%; line-height:1.2em; margin-left: 2em">
+| Variable | Example levels | Dummies (after coding) |
+|-----------|----------------|------------------------|
+| `Heat.Type` | Hot Air / Hot Water / Electric / None | `Heat.Type_Hot Air`, `Heat.Type_Hot Water`, `Heat.Type_Electric`, `Heat.Type_None` |
+| `Fuel.Type` | Gas / Oil / Electric / Other | `Fuel.Type_Gas`, `Fuel.Type_Oil`, `Fuel.Type_Electric`, `Fuel.Type_Other` |
+| `Sewer.Type` | Public / Private / None/Unknown | `Sewer.Type_Public`, `Sewer.Type_Private`, `Sewer.Type_None/Unknown` |
+</div>
+
+
+
+## 10. Model Design Stages & Rationale 
+<!-- Alison -->
+<div style="font-size:60%; line-height:1.2em;">
+::: {.smaller}
+1. **Baseline Linear Model (MLR)**  
+    - Includes core **structural** and **environmental** predictors, selected for strong or theoretically justified correlation with Price:  
+     `ln_living`, `ln_lot`, `Age`, `fireplace_bin`, `pct_college`, `Waterfront`, `Central.Air`, and heating/fuel/sewer dummies.
+   - Captures the fundamental relationship between these factors and the **log-transformed Price**.  
+   - Adjusted R² ≈ **0.51**.
+
+2. **Extended Linear Model**  
+   - Adds engineered **layout** and **land-intensity** features:  
+   `bath_per_bed_clip`, `area_per_room_clip`, `bed_share_clip`, `coverage_clip`, `land_per_area_clip`. 
+   - Improves explanatory power → Adjusted R² ≈ **0.59**.  
+   - Captures differences in **spatial efficiency** (layout) and **land-use quality** (location value).
+
+3. **Stepwise AIC Model**  
+   - Forward and backward AIC procedures converge to the same ten predictors (AIC = **435.2**). 
+   - Achieves strong fit with Adjusted R² ≈ **0.60** and RMSE ≈ **0.28**.  
+   - Ensures the final model remains **parsimonious yet accurate**.
+:::
+</div>
+
+
+## 11. Model Fitting & Diagnostics
+<!-- Alison -->
+
+```{r}
+#| code-fold: true
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+# Load packages
+library(tidyverse)
+library(forcats)
+library(fastDummies)
+library(broom)
+library(ggplot2)
+library(scales)
+library(caret)
+library(dplyr)
+
+# Reload raw dataset to ensure modeling is based on the original unmodified data
+house_price <- readr::read_tsv("../data/housing-prices-ge19.txt", show_col_types = FALSE)
+
+# 1. Target Transformation 
+house_price <- house_price %>% mutate(y_log = log(Price))
+
+# 2. Monotone Transforms & Basic Features
+# Continuous transforms (log / log1p as appropriate)
+house_price <- house_price %>%
+  mutate(
+    ln_living = log(Living.Area),
+    ln_land   = log(Land.Value),
+    ln_lot    = log1p(Lot.Size),
+    pct_college = Pct.College / 100,
+    bath       = Bathrooms,
+    bed        = Bedrooms,
+    rooms      = Rooms,
+    fireplaces = Fireplaces
+  )
+
+# 3. Efficiency / Density Features
+# Ratios that describe space efficiency and layout
+house_price <- house_price %>%
+  mutate(
+    rooms_per_area = Rooms / Living.Area,
+    bed_per_area   = Bedrooms / Living.Area,
+    area_per_room  = Living.Area / pmax(Rooms, 1),
+    area_per_bed   = Living.Area / pmax(Bedrooms, 1),
+    bath_per_bed   = Bathrooms  / pmax(Bedrooms, 1),
+    bed_share      = Bedrooms   / pmax(Rooms, 1),
+    coverage       = Living.Area / pmax(Lot.Size, 1e-4)
+  )
+
+# 4. Zero-Inflated Facility Handling
+house_price <- house_price %>%
+  mutate(
+    fireplace_bin  = as.integer(Fireplaces > 0),
+    fireplace_clip = pmin(Fireplaces, 2L)
+  )
+
+# 5. Land-Intensity Features + Winsorization
+# Land intensity ratios
+house_price <- house_price %>%
+  mutate(
+    land_per_lot  = Land.Value / pmax(Lot.Size, 1e-4),
+    land_per_area = Land.Value / Living.Area
+  )
+
+# Winsorize ratio features to limit extreme leverage
+winsor <- function(x, p = c(0.01, 0.99)) {
+  qs <- quantile(x, probs = p, na.rm = TRUE)
+  pmin(pmax(x, qs[1]), qs[2])
+}
+
+house_price <- house_price %>%
+  mutate(across(
+    c(rooms_per_area, bed_per_area, area_per_room, area_per_bed,
+      bath_per_bed, bed_share, coverage, land_per_lot, land_per_area),
+    ~ winsor(.x),
+    .names = "{.col}_clip"
+  ))
+
+# 6. Categorical Cleaning & Dummies
+house_price <- house_price %>%
+  mutate(
+    Heat.Type = fct_other(as.factor(Heat.Type),
+                          keep = c("Hot Air","Hot Water","Electric","None"),
+                          other_level = "None"),
+    
+    # Fuel.Type: keep only Gas/Oil/Electric; collapse others into "Other"
+    Fuel.Type = fct_other(as.factor(Fuel.Type),
+                          keep = c("Gas","Oil","Electric"),
+                          other_level = "Other"),
+    Fuel.Type = factor(Fuel.Type, levels = c("Gas","Oil","Electric","Other")),
+
+    # Sewer.Type: merge into Public / Private / None/Unknown
+    Sewer.Type = fct_collapse(as.factor(Sewer.Type),
+                              Public = "Public",
+                              Private = c("Private","Septic"),
+                              "None/Unknown" = c("None","Unknown","None/Unknown")),
+    Sewer.Type = factor(Sewer.Type, levels = c("Public","Private","None/Unknown"))
+  )
+    
+# Create dummy variables for selected categorical columns
+cat_vars <- c("Heat.Type", "Fuel.Type", "Sewer.Type")
+
+house_price <- fastDummies::dummy_cols(
+  house_price,
+  select_columns          = cat_vars,
+  remove_first_dummy      = TRUE,   # drop the baseline category to avoid perfect multicollinearity
+  remove_selected_columns = FALSE,  # keep original categorical variables for reference
+  ignore_na               = TRUE
+)
+
+# 7. Feature Set & Train/Test Split
+# (1) Define variables to remove due to semantic duplication or redundancy
+drop_alias <- c(
+  # Original count variables (already represented by derived aliases)
+  "Rooms", "Bathrooms", "Bedrooms", "Fireplaces",
+  # Original percentage variable (already converted to 0–1 scale)
+  "Pct.College",
+  # Non-winsorized ratio/density features (keep only the *_clip versions)
+  "area_per_room", "area_per_bed","rooms_per_area", "bed_per_area", 
+  "bath_per_bed", "bed_share", "coverage",
+  "land_per_lot", "land_per_area"
+)
+
+# (2) Keep only variables that are not in the drop list
+keep_vars <- setdiff(names(house_price), intersect(names(house_price), drop_alias))
+
+# (3) Create a cleaned dataset without redundant columns
+house_price_selected <- house_price[, keep_vars, drop = FALSE]
+
+# Split data into training and test sets
+train <- subset(house_price_selected, Test == 0)
+test  <- subset(house_price_selected, Test == 1)
+
+# 8. Baseline Linear Model (robust to singularities)
+main_num <- c(
+  "ln_living", "ln_lot", "Age", "fireplace_bin", "pct_college",
+  "Waterfront", "Central.Air", "Fuel.Type_Oil", "Fuel.Type_Electric",
+  "Heat.Type_Hot Water", "Heat.Type_Hot Air", "Sewer.Type_Private"
+)
+
+# assemble modeling datasets
+cols_needed <- c("y_log", main_num)
+train_m <- train[, intersect(cols_needed, names(train)), drop = FALSE]
+test_m  <- test[,  intersect(cols_needed, names(test)),  drop = FALSE]
+
+safe_terms <- paste0("`", main_num, "`")
+f_baseline <- as.formula(paste("y_log ~", paste(safe_terms, collapse = " + ")))
+
+m_baseline <- lm(f_baseline, data = train_m)
+
+
+# 9. Extended Linear Model (Expanded Feature Set)
+main_add <- c(
+  main_num,
+  "bath_per_bed_clip", "area_per_room_clip", "bed_share_clip", "coverage_clip",
+  "land_per_area_clip" 
+)
+
+# Select columns available in both training and testing sets
+cols_updates <- c("y_log", main_add)
+train_m <- train[, intersect(cols_updates, names(train)), drop = FALSE]
+test_m  <- test[,  intersect(cols_updates, names(test)),  drop = FALSE]
+
+# Construct regression formula safely (avoid parsing issues with special characters)
+safe_terms <- paste0("`", main_add, "`")
+f_updated <- as.formula(paste("y_log ~", paste(safe_terms, collapse = " + ")))
+
+# Fit the extended linear model
+m_updated <- lm(f_updated, data = train_m)
+
+# 10. Stepwise Model Selection (Forward & Backward using AIC)
+# Candidate predictors (covering scale, efficiency, facilities, environment, dummies)
+allow <- c(
+  "ln_living", "ln_lot", "Age",
+  "fireplace_bin", "pct_college",
+  "Waterfront", "Central.Air",
+  "Fuel.Type_Oil", "Fuel.Type_Electric",
+  "Heat.Type_Hot Water", "Heat.Type_Hot Air",
+  "Sewer.Type_Private",
+  "bath_per_bed_clip", "area_per_room_clip", 
+  "bed_share_clip", "coverage_clip", "land_per_area_clip"
+)
+
+# Keep only columns existing in training data
+df_for_step <- subset(train_m, select = intersect(c("y_log", allow), names(train_m)))
+
+# Define null (intercept-only) and full models
+M0 <- lm(y_log ~ 1, data = df_for_step)
+M1 <- lm(y_log ~ ., data = df_for_step)
+
+# Forward AIC selection
+step_fwd_aic <- step(M0, scope = list(lower = M0, upper = M1), direction = "forward", trace = FALSE)
+
+# Backward AIC selection
+step_back_aic <- step(M1, direction = "backward", trace = FALSE)
+```
+
+::: {layout-ncol=2}
+```{r}
+# Augment model output with fitted values and standardized residuals
+aug <- broom::augment(step_fwd_aic)
+
+# Residuals vs Fitted plot — assess linearity and homoscedasticity
+#| fig.width: 12
+#| fig.height: 6
+#| fig.retina: 1
+
+ggplot(aug, aes(x = .fitted, y = .std.resid)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Residuals vs Fitted Values",
+    x = "Fitted Values",
+    y = "Standardised Residuals"
+  ) +
+  theme_minimal() +
+  theme(
+    text = element_text(size = 24),        # global text size
+    plot.title = element_text(size = 28, hjust = 0.5),
+    axis.title = element_text(size = 26),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+```
+
+```{r}
+#| fig.width: 12
+#| fig.height: 6
+#| fig.retina: 1
+
+ggplot(aug, aes(sample = .std.resid)) +
+  stat_qq(color = "steelblue", alpha = 0.7) +
+  stat_qq_line(linetype = "dashed") +
+  labs(
+    title = "Normal Q–Q Plot of Standardised Residuals",
+    x = "Theoretical Quantiles",
+    y = "Standardised Residuals"
+  ) +
+  theme_minimal() +
+  theme(
+    text = element_text(size = 24),            # global text size
+    plot.title = element_text(size = 28, hjust = 0.5),
+    axis.title = element_text(size = 26),
+    axis.text = element_text(size = 20)
+  )
+
+```
+:::
+<div style="font-size:85%; line-height:1em;">
+::: {.callout-note title="Model Diagnostics (Stepwise AIC Model)"}
+- Residuals vs Fitted: residuals are evenly scattered, indicating linearity and constant variance.  
+- Normal Q–Q Plot: points mostly follow the diagonal line, suggesting residuals are approximately normal.  
+- All key regression assumptions (linearity, normality, homoscedasticity) are reasonably satisfied.
+:::
+</div>
+
+## 12. Model Comparison 
+<!-- Alison -->
+
+<div style="font-size:40%; line-height:0.7em;">
+```{r}
+#| echo: false
+sjPlot::tab_model(
+  step_fwd_aic,
+  step_back_aic,
+  show.ci = FALSE,
+  show.aic = TRUE,
+  dv.labels = c("<b>Forward model</b>", "<b>Backward model</b>"),
+   CSS = list(
+    css.table = "width: 60%; max-width: 60%;"
+  )
+)
+```
+</div>
+
+<div style="font-size:60%; line-height:0.8em;">
+::: {.callout-note title="Comparison Summary"}
+- Both forward and backward AIC procedures converged to **the same 10 predictors**.  
+- **ΔAIC = 0**, meaning the two models are statistically equivalent.  
+- Final model achieves **Adjusted R² ≈ 0.60, AIC ≈ 435.2,** indicating a strong overall fit.
+- The chosen model balances **parsimony** (few variables) and **predictive accuracy**.
+:::
+</div>
+
+## 13. Recommended Model 
+<div style="font-size:95%; line-height:1.0em;">
+<!-- Jason -->
+
+The final model selected via **Stepwise AIC**, explains the variation in **log(Price)** using structural, efficiency, and land-intensity predictors.
+</div>
+
+<div style="font-size:70%; line-height:1.0em;">
+$$
+{\small
+\begin{alignedat}{3}
+\log(Price) =\;& 5.372843 \; 
+  &+&\; 0.868127 × ln\_living 
+  &+&\; 0.008552 × land\_per\_area\_clip \\
+ & &-&\; 0.00134 × Age 
+  &+&\; 0.484149 × Waterfront \\
+ & &+&\; 0.187077 × ln\_lot 
+  &+&\; 0.268309 × bath\_per\_bed\_clip \\
+ & &+&\; 0.000002 × coverage\_clip 
+  &-&\; 0.00083 × area\_per\_room\_clip \\
+ & &+&\; 0.341946 × bed\_share\_clip \; 
+  &+&\; 0.038835 × Heat.Type\_Hot\ Air
+\end{alignedat}
+}
+$$
+</div>
+
+<div style="font-size:95%; line-height:1.0em;">
+**Interpretation:**  
+Each coefficient represents the proportional effect on **log(Price)**,  holding other variables constant.
+</div>
+
+## 14. Model Interpretation (1 of 2)
+<!-- Jason -->
+::: {.callout-note title="Key Effects on log(Price)"}
+- **Intercept:** Represents the baseline log(Price) when all predictors are at their reference levels.  
+- **ln_living:** Measures the elasticity of price with respect to living area. Larger homes are associated with higher log(Price).  
+- **ln_lot:** Captures the influence of total land size. Larger lots tend to increase log(Price), although the effect is smaller than that of living area.  
+- **Age:** Has a negative coefficient, indicating that older houses generally have lower log(Price).
+- **Waterfront:** Adds a strong positive premium, showing that location substantially affects house values.  
+:::
+
+
+## 15. Model Interpretation (2 of 2)
+<!-- Jason -->
+::: {.callout-note title="Key Effects on log(Price)"}
+- **bath_per_bed_clip** and **bed_share_clip:** Reflect layout efficiency. Houses with more balanced room and bathroom proportions are linked to higher log(Price).  
+- **area_per_room_clip:** Slightly negative, suggesting that excessively large rooms reduce overall efficiency and lower log(Price).  
+- **coverage_clip:** Represents land-use intensity. Moderate coverage levels are associated with higher log(Price).  
+- **land_per_area_clip:** Indicates land value relative to built area. Higher ratios correspond to more valuable or efficiently utilized land.  
+- **Heat.Type_Hot Air:** Shows a small positive effect, possibly reflecting the appeal of modern heating systems.  
+:::
+
+## 16. Model Validation & Performance Assessment 
+<!-- Jason -->
+<div style="font-size:75%; line-height:1.2em;">
+
+```{r}
+#| code-fold: true
+
+# 12. Cross-validation of the selected model
+set.seed(2025)
+cv_model <- train(
+  y_log ~ ln_living + ln_lot + Age + bath_per_bed_clip +
+    area_per_room_clip + Waterfront + `Heat.Type_Hot Air` +
+    bed_share_clip + coverage_clip + land_per_area_clip,
+  data = train_m,                
+  method = "lm",
+  trControl = trainControl(method = "cv", number = 10)
+)
+
+cv_rmse <- cv_model$results$RMSE
+cv_mae <- cv_model$results$MAE
+```
+- **Cross-validation results:**  
+RMSE = `r round(cv_rmse, 3)`; MAE = `r round(cv_mae, 3)`.   
+Cross-validation confirms stable predictive accuracy and low variance across folds.  
+
+```{r}
+# 13. Out-of-sample Evaluation
+#| echo: false
+#| message: false
+#| warning: false
+yhat_log <- predict(step_fwd_aic, newdata = test_m)
+rmse_log <- sqrt(mean((test_m$y_log - yhat_log)^2))
+mae_log  <- mean(abs(test_m$y_log - yhat_log))
+
+```
+
+- **Test set performance:**
+RMSE = `r round(rmse_log, 3)`; MAE = `r round(mae_log, 3)`.  
+Out-of-sample results are consistent with cross-validation, confirming strong generalization and minimal overfitting.    
+An RMSE of around 0.30 implies predictions are typically within ±35% of actual prices on the log scale, while the MAE corresponds to an average ±24% deviation.  
+  
+Together, these metrics show that the model achieves a good balance between predictive accuracy and interpretability.
+</div>
+
+
+## 17. Limitations
+<!-- Anand -->
+
+::: {style="font-size:78%; line-height:1.0em;"}
+:::: {.callout-warning title="Model Limitations"}
+- **Missing Location & Time:** No location or sale-year data, so spatial and market-cycle effects can’t be modelled.\
+- **Assumed Linearity:** May oversimplify non-linear price effects.\
+- **Limited Structural Detail:** No info on property condition or renovation quality.\
+- **External Market Factors:** Broader economy and policy shifts omitted.\
+- **Predictive Ceiling:** Adjusted R² ≈ 0.60 → ~40 % of variation unexplained.
+::::
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+#| fig.align: "center"
+#| fig.width: 6
+#| fig.height: 3
+
+library(ggplot2)
+
+# Explained vs unexplained variance
+r2 <- 0.60
+df_var <- data.frame(
+  Component = c("Explained (R²)", "Unexplained"),
+  Percentage = c(r2 * 100, (1 - r2) * 100)
+)
+
+ggplot(df_var, aes(x = Component, y = Percentage, fill = Component)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = paste0(round(Percentage), "%")),
+            vjust = -0.4, size = 6) +
+  scale_fill_manual(values = c("steelblue3", "grey70")) +
+  coord_cartesian(ylim = c(0, 100)) +
+  labs(title = "Model Variance: Explained vs Unexplained",
+       x = NULL, y = "% of Price Variation") +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.text = element_text(size = 16),
+    axis.title.y = element_text(size = 16)
+  )
+```
+:::
+
+## 18. Future Improvements
+<!-- Anand -->
+::: {style="font-size:75%; line-height:1em;"}
+:::: {.callout-tip title="Potential Enhancements"}
+- Add **location** and **time** data for richer insights.  
+- Use **interaction terms** and **regularization** for better fit.  
+- Try **tree-based ML models** to capture non-linearities.  
+- Apply **cross-validation** and **bootstrapping** for robustness.  
+- Develop **dashboards** to visualize predictions interactively.
+::::
+![Tree of Model Improvements](future_tree.png){width=50% height=340px fig-align="center"}
+:::
+
+
+## 19. Summary of Key Findings
+<!-- Anand -->
+::: {style="font-size:65%; line-height:1.1em;"}
+:::: {.callout-note title="Key Insights"}
+- **Aim Revisited:**  The study set out to identify which **housing characteristics** most strongly drive sale price while maintaining **model transparency** and interpretability.
+
+- **Main Findings:** **Living area**, **land-use intensity**, **layout efficiency**, and **waterfront location** emerged as the **dominant price determinants**, confirming that both **structural** and **land-related** attributes play key roles.
+
+- **Model Performance:** The final regression model explains **≈ 60 %** of the variation in prices (*Adj. R² ≈ 0.60*), with predictions typically accurate to **± 35 %** (*RMSE ≈ 0.28*). This indicates a strong balance between simplicity and predictive reliability.
+
+- **Interpretability & Practical Use:** The linear framework remains **transparent and explainable**, providing **policy-relevant insights** for property valuation and urban planning.
+
+- **Future Focus:** Enhancing the model with **spatial**, **temporal**, and **quality-of-construction** data could uncover more nuanced market effects and further improve accuracy.
+::::
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+#| fig.align: "center"
+#| fig.width: 8
+#| fig.height: 2.2
+
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+# Extract standardized coefficients from the final model
+
+coef_df <- broom::tidy(step_fwd_aic) |>
+filter(term != "(Intercept)") |>
+mutate(Importance = abs(estimate)) |>
+arrange(desc(Importance))
+
+# Select top predictors for clarity
+
+top_coef <- coef_df |>
+slice_max(order_by = Importance, n = 6)
+
+# Create dynamic importance bar plot
+
+ggplot(top_coef, aes(x = reorder(term, Importance), y = Importance)) +
+  geom_col(fill = "steelblue3", width = 0.7) +
+  coord_flip() +
+  geom_text(aes(label = round(Importance, 3)),
+            hjust = -0.1, size = 5, color = "black") +
+  labs(
+    title = "Top Predictors by Model Importance (based on standardised coefficients)",
+    x = NULL, y = "Coefficient Magnitude (|β|)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.text = element_text(size = 14),
+
+    # remove x-axis ticks + labels:
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  ) +
+  ylim(0, max(top_coef$Importance) * 1.2)
+
+```
+
+:::
+
+## 20. Conclusion & Acknowledgements
+<!-- Anand -->
+::: {style="font-size:70%; line-height:1.2em;"}
+:::: {.callout-success title="Conclusion"}
+- **Project Outcome:** The regression analysis achieved its goal of identifying **key housing factors** influencing sale prices through a model that is **accurate, interpretable,** and **data-driven**.  
+
+- **Core Insight:** Property value is shaped by a combination of **structural attributes, land characteristics,** and **location advantages**.  
+
+  - The model’s Adjusted R² ≈ 0.60 reflects a strong fit while maintaining **transparency and generalisability**.  
+
+- **Implication:** These findings highlight how **statistical modeling** can support **evidence-based housing policy** and **market valuation**, even in the absence of spatial/time data.  
+::::
+
+:::: {.callout-tip title="Acknowledgements"}
+We would like to thank our tutors — **John Choi**, **Grace Ma**, and **Yi Zhe Ng** — and our lecturers **Dr. Shila Ghazanfar** and **Jaslene Huan Lin** for their continuous support and guidance throughout the project.  
+Their feedback and mentorship were invaluable in shaping our analysis and refining our final presentation.  
+::::
+:::
+

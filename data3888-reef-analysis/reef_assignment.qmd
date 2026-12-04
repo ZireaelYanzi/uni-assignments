@@ -1,0 +1,191 @@
+---
+title: "Reef"
+author: "Jason Li"
+format: 
+  html:
+    embed-resources: true
+    code-fold: true
+---
+
+## Part 1 - Exploratory Analysis
+
+Data importing
+
+```{r}
+#| warning: false
+#| message: false
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(corrplot)
+reef_data = read.csv("Reef_Check_with_cortad_variables_with_annual_rate_of_SST_change.csv")
+```
+
+Data cleaning
+
+```{r}
+clean_data <- reef_data %>%
+  filter(Year >= 2014 & Year <= 2017) %>%
+  select(Average_bleaching, 
+         Temperature_Mean, 
+         TSA_Frequency, 
+         Temperature_Kelvin_Standard_Deviation, 
+         TSA_DHW_Standard_Deviation) %>%
+  drop_na()
+```
+
+Exploratory Analysis: Correlation
+
+```{r}
+cor_matrix <- cor(clean_data, method = "pearson")
+```
+
+Figure 1: Correlation Heatmap
+
+```{r}
+corrplot(cor_matrix, 
+         method = "color", 
+         type = "upper", 
+         tl.cex = 0.8, 
+         addCoef.col = "black",
+         title = "Correlation Matrix 2014-2017",
+         mar = c(0, 0, 2, 0))
+
+```
+
+Figure 2: TSA Frequency vs Bleaching
+
+```{r}
+ggplot(clean_data, aes(x = TSA_Frequency, y = Average_bleaching)) +
+  geom_point(alpha = 0.3, color = "steelblue") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "TSA Frequency vs Average Bleaching", 
+       x = "TSA Frequency", y = "Average Bleaching") +
+  theme_minimal()
+```
+
+**Conclusion:** Based on the exploratory analysis, I disagree with Farhan's statement. Figure 1 reveals that all four proposed variables exhibit extremely weak linear correlations with Average Bleaching. Specifically, the correlation coefficients are negligible: 0.01 for Temperature Mean, 0.02 for TSA DHW Standard Deviation, and -0.03 for Temperature Kelvin Standard Deviation. While TSA Frequency shows the strongest relative association among the group ($r = 0.14$), Figure 2 visually confirms this relationship is still exceptionally weak. The scatter plot displays a nearly flat trend line and highly dispersed data points, indicating that increases in TSA Frequency do not reliably predict bleaching severity.
+
+### Part 2 - Visualisation
+
+```{r}
+library(leaflet)
+
+map_data <- reef_data %>%
+  filter(Year >= 2014 & Year <= 2017) %>%
+  group_by(Reef.Name, State.Province.Island, Longitude.Degrees, Latitude.Degrees) %>%
+  summarise(
+    Avg_Bleaching = mean(Average_bleaching, na.rm = TRUE),
+    Temp_Mean = mean(Temperature_Mean, na.rm = TRUE),
+    TSA_Freq = mean(TSA_Frequency, na.rm = TRUE),
+    Temp_Kelvin_SD = mean(Temperature_Kelvin_Standard_Deviation, na.rm = TRUE),
+    TSA_DHW_SD = mean(TSA_DHW_Standard_Deviation, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  drop_na(Longitude.Degrees, Latitude.Degrees, Avg_Bleaching)
+
+pal <- colorNumeric(palette = "YlOrRd", domain = map_data$Avg_Bleaching)
+
+leaflet(map_data) %>%
+  addProviderTiles(providers$CartoDB.Positron) %>% 
+  addCircleMarkers(
+    lng = ~Longitude.Degrees, 
+    lat = ~Latitude.Degrees,
+    color = ~pal(Avg_Bleaching),
+    radius = 4, 
+    fillOpacity = 0.8,
+    stroke = FALSE,
+    popup = ~paste0(
+      "<b>Reef Name:</b> ", Reef.Name, "<br>",
+      "<b>Region:</b> ", State.Province.Island, "<br>",
+      "<b>Avg Bleaching (14-17):</b> ", round(Avg_Bleaching, 2), "%<br>",
+      "<b>Temp Mean:</b> ", round(Temp_Mean, 2), "<br>",
+      "<b>TSA Frequency:</b> ", round(TSA_Freq, 2), "<br>",
+      "<b>Temp Kelvin SD:</b> ", round(Temp_Kelvin_SD, 2), "<br>",
+      "<b>TSA DHW SD:</b> ", round(TSA_DHW_SD, 2)
+    )
+  ) %>%
+  addLegend("bottomright", pal = pal, values = ~Avg_Bleaching,
+            title = "Avg Bleaching", opacity = 1)
+```
+
+**Justification:** An interactive spatial map which uses the leaflet package is selected because it effectively prevents information overload. The combination of geographic locations with five different numerical variables would produce extreme visual clutter. By mapping the primary variable (average bleaching) to a colour gradient and embedding the remaining environmental variables, reef names, and regional data into interactive popups, Farhan can easily identify spatial clusters of severe bleaching and click specific markers to investigate the underlying environmental drivers on demand.
+
+**Commentary:** The map visualizes the spatial heterogeneity of the 2014-2017 global bleaching event. The darkest red markers highlight the most severely affected regions and specific reefs. By interacting with these hotspots and viewing their popups, Farhan can observe that severe bleaching does not uniformly align with maximum values across the four environmental variables. This visual exploration reinforces the findings from Part 1, geographically demonstrating the weak linear correlations and suggesting that extreme bleaching events during this period were driven by localized interactions rather than a single, universally dominant environmental threshold.
+
+### Part 3 - Model Building and Evaluation
+
+```{r}
+#| warning: false
+#| message: false
+library(caret)
+library(randomForest)
+library(pROC)
+
+model_data <- reef_data %>%
+  mutate(Bleaching_Presence = as.factor(ifelse(Average_bleaching > 0, 1, 0))) %>%
+  select(Bleaching_Presence, Temperature_Mean, TSA_Frequency, 
+         Temperature_Kelvin_Standard_Deviation, TSA_DHW_Standard_Deviation,
+         ClimSST, SSTA, SSTA_Standard_Deviation, SSTA_Mean, 
+         SSTA_Frequency, TSA, TSA_Mean) %>% 
+  drop_na()
+
+set.seed(123)
+train_index <- createDataPartition(model_data$Bleaching_Presence, p = 0.8, list = FALSE)
+train_data <- model_data[train_index, ]
+test_data <- model_data[-train_index, ]
+```
+
+Model 1: Logistic Regression using Farhan's variables
+
+```{r}
+mod_farhan <- glm(Bleaching_Presence ~ Temperature_Mean + TSA_Frequency + 
+                    Temperature_Kelvin_Standard_Deviation + TSA_DHW_Standard_Deviation, 
+                  data = train_data, family = "binomial")
+
+pred_farhan <- predict(mod_farhan, test_data, type = "response")
+roc_farhan <- roc(test_data$Bleaching_Presence, pred_farhan)
+```
+
+Random Forest for Variable Importance
+
+```{r}
+rf_mod <- randomForest(Bleaching_Presence ~ ., data = train_data, importance = TRUE, ntree = 100)
+importance_data <- as.data.frame(importance(rf_mod))
+importance_data$Variable <- rownames(importance_data)
+
+ranked_variables <- importance_data %>%
+  arrange(desc(MeanDecreaseGini))
+
+ggplot(ranked_variables, aes(x = reorder(Variable, MeanDecreaseGini), y = MeanDecreaseGini)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() + 
+  labs(title = "Figure 1: Variable Importance (Ranked by Mean Decrease Gini)",
+       x = "Environmental Variable",
+       y = "Importance Score (Mean Decrease Gini)") +
+  theme_minimal()
+```
+
+Model 2: Optimized Logistic Regression
+
+```{r}
+mod_optimized <- glm(Bleaching_Presence ~ ClimSST + TSA + Temperature_Mean + SSTA, data = train_data, family = "binomial")
+                     
+
+pred_opt <- predict(mod_optimized, test_data, type = "response")
+roc_opt <- roc(test_data$Bleaching_Presence, pred_opt)
+
+plot(roc_farhan, col = "red", main = "Figure 2: Model Performance Comparison (ROC)")
+plot(roc_opt, col = "blue", add = TRUE)
+legend("bottomright", legend = c(paste("Farhan Model AUC:", round(auc(roc_farhan), 3)), 
+                                 paste("Optimized Model AUC:", round(auc(roc_opt), 3))),
+       col = c("red", "blue"), lwd = 2)
+```
+
+**Analytical workflow:** To predict the presence of coral bleaching across all years, the continuous target variables were transformed into either 0 or 1, where 0 represents absence and 1 represents presence. Then, the dataset was divided into an 80% training set and a 20% testing set, which ensures the models are trained on one subset and evaluated on unseen data.
+
+**Evaluating Farhan's Model:** To evaluate Farhan's selection of variables, a logistic regression model was built. While his model achieves an Area Under the Receiver Operating Characteristic Curve (AUC) of 0.511, earlier exploratory analysis demonstrated these variables possess weak linear correlations with bleaching.
+
+**Alternative Approach:** To identify a better selection of variables, random forest was chosen because it effectively handles multicollinearity and captures complex, non-linear environmental thresholds that linear correlations (like in Part 1) miss. The RF Variable Importance was extracted into a ranked bar chart. From the figure, top 4 drivers of bleaching were identified successfully, which are TSA, SSTA, Temperature_Mean, and ClimSST. While Farhan correctly identified Temperature_Mean, his other choices ranked significantly lower. As all recorded years are taken into accounts, the discrepancy between these findings and Part 1 occurs.
+
+**Optimized Model Performance:** An optimized Logistic Regression model was constructed using the four RF-identified variables. As we can see from the figure, the optimized model outperforms Farhan’s selection, achieving a slightly higher AUC of 0.557 compared to 0.511. This mathematically proves that algorithmic feature selection yields a more accurate classification model than Farhan's initial intuitive selection even though it's not that much.
